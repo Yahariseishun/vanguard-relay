@@ -7,7 +7,7 @@ relay_server.py — เซิร์ฟเวอร์ตัวกลางขอ
 
 รัน:  pip install websockets  &&  python relay_server.py      (พอร์ตจาก env PORT หรือ 8765)
 """
-import asyncio, json, os, random, secrets, time, logging, hashlib, hmac, unicodedata, urllib.parse
+import asyncio, base64, json, os, random, secrets, time, logging, hashlib, hmac, unicodedata, urllib.parse
 from http import HTTPStatus
 from websockets.asyncio.server import serve
 
@@ -138,6 +138,41 @@ class JsonStore:
         if old: self._save()
         return len(old)
 
+    # ---------- คลังรวม (ไฟล์: ใช้ทดสอบเท่านั้น) ----------
+    def _lib(self):
+        return self.data.setdefault("lib", {})
+
+    async def lib_has(self, ids):
+        return [i for i in ids if i in self._lib()]
+
+    async def lib_add(self, it, full, thumb):
+        lib = self._lib()
+        if it["id"] in lib: return False
+        lib[it["id"]] = dict(it, created=time.time())
+        im = self.data.setdefault("lib_img", {})
+        if it["img"]: im.setdefault(it["img"], [base64.b64encode(full).decode(), base64.b64encode(thumb).decode()])
+        self._save(); return True
+
+    async def lib_list(self, kind, q, filt, owner, offset, limit):
+        r = [i for i in self._lib().values() if i["kind"] == kind and lib_match(i, q, filt, owner)]
+        r.sort(key=lambda i: -i["created"])
+        return r[offset:offset + limit], len(r)
+
+    async def lib_img(self, h, full):
+        x = self.data.get("lib_img", {}).get(h)
+        return base64.b64decode(x[0 if full else 1]) if x else None
+
+    async def lib_del(self, id, owner):
+        i = self._lib().get(id)
+        if not i or (owner is not None and i["owner"] != owner): return False
+        del self._lib()[id]
+        if not any(x["img"] == i["img"] for x in self._lib().values()): self.data.get("lib_img", {}).pop(i["img"], None)
+        self._save(); return True
+
+    async def lib_usage(self, owner):
+        n = sum(1 for i in self._lib().values() if i["owner"] == owner)
+        return n, sum(len(a) + len(b) for a, b in self.data.get("lib_img", {}).values()) * 3 // 4
+
     async def count_users(self):
         return len(self.data["users"])
 
@@ -185,6 +220,13 @@ class PgStore:
         await self._q("execute", """
             ALTER TABLE vg_users ADD COLUMN IF NOT EXISTS pw_plain TEXT;
             ALTER TABLE vg_users ADD COLUMN IF NOT EXISTS last_login TIMESTAMPTZ;""")
+        await self._q("execute", """
+            CREATE TABLE IF NOT EXISTS vg_lib_img (h TEXT PRIMARY KEY, full_ BYTEA NOT NULL, thumb BYTEA NOT NULL);
+            CREATE TABLE IF NOT EXISTS vg_lib (
+                id TEXT PRIMARY KEY, kind TEXT NOT NULL, owner TEXT NOT NULL, owner_name TEXT NOT NULL, name TEXT NOT NULL,
+                img TEXT NOT NULL DEFAULT '', cat TEXT NOT NULL DEFAULT '', grade INT NOT NULL DEFAULT 0, data TEXT NOT NULL DEFAULT '{}',
+                created TIMESTAMPTZ NOT NULL DEFAULT now());
+            CREATE INDEX IF NOT EXISTS vg_lib_kind ON vg_lib (kind, created DESC);""")
         log.info("database ready (%d users)", await self.count_users())
 
     async def _q(self, kind, sql, *args):
@@ -231,6 +273,46 @@ class PgStore:
     async def del_session(self, tk):
         await self._q("execute", "DELETE FROM vg_sessions WHERE tok=$1", tk)
 
+    # ---------- คลังรวม ----------
+    async def lib_has(self, ids):
+        return [r["id"] for r in await self._q("fetch", "SELECT id FROM vg_lib WHERE id = ANY($1::text[])", ids)]
+
+    async def lib_add(self, it, full, thumb):
+        if it["img"]:
+            await self._q("execute", "INSERT INTO vg_lib_img (h, full_, thumb) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING", it["img"], full, thumb)
+        r = await self._q("execute", """INSERT INTO vg_lib (id, kind, owner, owner_name, name, img, cat, grade, data)
+                                        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT DO NOTHING""",
+                          it["id"], it["kind"], it["owner"], it["owner_name"], it["name"], it["img"], it["cat"], it["grade"], json.dumps(it["data"], ensure_ascii=False))
+        return r.endswith("1")
+
+    async def lib_list(self, kind, q, filt, owner, offset, limit):
+        w, a = ["kind=$1"], [kind]
+        def add(cond, v):
+            a.append(v); w.append(cond.replace("?", f"${len(a)}"))
+        if q:
+            like = "%" + q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+            add("(name ILIKE ? OR owner_name ILIKE ?)", like)
+        if owner: add("owner=?", owner)
+        if filt.startswith("g") and filt[1:].isdigit(): add("grade=?", int(filt[1:]))
+        elif filt: add("cat LIKE ?", f"%|{filt}|%")
+        cond = " AND ".join(w)
+        rows = await self._q("fetch", f"SELECT id, kind, owner, owner_name, name, img, cat, grade, data FROM vg_lib WHERE {cond} ORDER BY created DESC, id LIMIT {int(limit)} OFFSET {int(offset)}", *a)
+        n = await self._q("fetchval", f"SELECT count(*) FROM vg_lib WHERE {cond}", *a)
+        return [dict(r, data=json.loads(r["data"])) for r in rows], n
+
+    async def lib_img(self, h, full):
+        return await self._q("fetchval", f"SELECT {'full_' if full else 'thumb'} FROM vg_lib_img WHERE h=$1", h)
+
+    async def lib_del(self, id, owner):
+        r = await self._q("execute", "DELETE FROM vg_lib WHERE id=$1 AND ($2::text IS NULL OR owner=$2)", id, owner)
+        if not r.endswith("1"): return False
+        await self._q("execute", "DELETE FROM vg_lib_img i WHERE NOT EXISTS (SELECT 1 FROM vg_lib l WHERE l.img=i.h)")
+        return True
+
+    async def lib_usage(self, owner):
+        n = await self._q("fetchval", "SELECT count(*) FROM vg_lib WHERE owner=$1", owner)
+        return n, await self._q("fetchval", "SELECT pg_total_relation_size('vg_lib_img') + pg_total_relation_size('vg_lib')")
+
     async def count_users(self):
         return await self._q("fetchval", "SELECT count(*) FROM vg_users")
 
@@ -255,6 +337,109 @@ class PgStore:
 
 
 store = PgStore(DB_URL) if DB_URL else JsonStore()
+
+
+# =====================================================================
+#  คลังรวม (Library): การ์ดและสลีฟที่ผู้เล่นทุกคนทำไว้ หยิบไปใช้ต่อได้
+# =====================================================================
+LIB_MAX_MB = int(os.environ.get("LIB_MAX_MB", "380"))        # Neon ฟรีให้ 0.5GB เผื่อที่ให้บัญชีผู้ใช้
+LIB_PER_USER = 3000
+LIB_FIELDS = {"name": str, "power": int, "shield": int, "grade": int, "critical": int, "type": str, "trigger_type": str,
+              "trigger_pow": int, "zone": str, "persona": bool, "sentinel": bool}
+_tok_cache = {}          # token hash -> (หมดอายุ, ukey, ชื่อ)
+_usage = [0.0, 0]
+
+
+def lib_cat(d):
+    """ป้ายหมวดไว้ค้นหา เช่น |trigger|critical|"""
+    t, z = d.get("type", ""), d.get("zone", "")
+    c = ["trigger", str(d.get("trigger_type", "")).lower()] if t == "Trigger Unit" else ["order"] if t == "Order" else ["token"] if t == "Token" else ["unit"]
+    if d.get("sentinel"): c.append("sentinel")
+    if d.get("persona"): c.append("persona")
+    if z == "Ride Deck": c.append("ride")
+    if z == "G Zone": c.append("gz")
+    return "|" + "|".join(x for x in c if x) + "|"
+
+
+def lib_match(i, q, filt, owner):
+    if owner and i["owner"] != owner: return False
+    if q and q.casefold() not in i["name"].casefold() and q.casefold() not in i["owner_name"].casefold(): return False
+    if filt.startswith("g") and filt[1:].isdigit(): return i["grade"] == int(filt[1:])
+    return not filt or f"|{filt}|" in i["cat"]
+
+
+async def lib_user(token):
+    k = token_key(token or "")
+    c = _tok_cache.get(k)
+    if c and c[0] > time.time(): return c[1], c[2]
+    r = await store.get_session(k)
+    if not r: return None
+    if len(_tok_cache) > 2000: _tok_cache.clear()
+    _tok_cache[k] = (time.time() + 300, r[0], r[1])
+    return r[0], r[1]
+
+
+def is_image(b):
+    return b[:3] == b"\xff\xd8\xff" or b[:8] == b"\x89PNG\r\n\x1a\n"
+
+
+async def handle_lib(msg):
+    op, rid = msg.get("op"), msg.get("rid")
+    def out(**k): return dict({"op": op, "rid": rid}, **k)
+    try:
+        u = await lib_user(msg.get("token"))
+        if not u: return out(err="กรุณาเข้าสู่ระบบใหม่")
+        ukey, uname = u
+        if op == "lib_has":
+            ids = [str(x)[:64] for x in (msg.get("ids") or [])[:500]]
+            return out(have=await store.lib_has(ids))
+        if op == "lib_list":
+            kind = "sleeve" if msg.get("kind") == "sleeve" else "card"
+            off, lim = max(0, int(msg.get("offset") or 0)), max(1, min(60, int(msg.get("limit") or 40)))
+            items, n = await store.lib_list(kind, str(msg.get("q") or "").strip()[:40], str(msg.get("filter") or "")[:20], ukey if msg.get("mine") else None, off, lim)
+            adm = ukey in _admins()
+            return out(total=n, offset=off, items=[{"id": i["id"], "name": i["name"], "by": i["owner_name"], "img": i["img"], "data": i["data"], "del": adm or i["owner"] == ukey} for i in items])
+        if op == "lib_img":
+            b = await store.lib_img(str(msg.get("h"))[:40], bool(msg.get("full")))
+            return out(h=msg.get("h"), full=bool(msg.get("full")), d=base64.b64encode(b).decode() if b else None)
+        if op == "lib_del":
+            ok = await store.lib_del(str(msg.get("id"))[:64], None if ukey in _admins() else ukey)
+            return out(ok=ok)
+        if op == "lib_put":
+            kind = "sleeve" if msg.get("kind") == "sleeve" else "card"
+            raw, d = msg.get("data") or {}, {}
+            for k, tp in LIB_FIELDS.items():
+                v = raw.get(k)
+                if v is None: continue
+                if tp is int: d[k] = max(-9999999, min(9999999, int(v)))
+                elif tp is bool: d[k] = bool(v)
+                else: d[k] = "".join(ch for ch in str(v) if ch.isprintable())[:60]
+            if kind == "sleeve": d = {}
+            name = (d.get("name") or "".join(ch for ch in str(raw.get("name") or "") if ch.isprintable())[:40]).strip() or ("สลีฟ" if kind == "sleeve" else "Card")
+            full, thumb = base64.b64decode(msg.get("full") or ""), base64.b64decode(msg.get("thumb") or "")
+            h = ""
+            if full:
+                if len(full) > 900_000 or len(thumb) > 90_000 or not is_image(full) or not is_image(thumb): return out(err="ไฟล์รูปใช้ไม่ได้หรือใหญ่เกินไป")
+                h = hashlib.sha1(full).hexdigest()[:16]
+            elif kind == "sleeve": return out(err="สลีฟต้องมีรูป")
+            if time.time() - _usage[0] > 60:
+                _usage[0], _usage[1] = time.time(), (await store.lib_usage(ukey))[1]
+            if _usage[1] > LIB_MAX_MB * 1024 * 1024: return out(err="คลังรวมเต็มแล้ว ให้แอดมินลบของเก่าออกก่อน", full_lib=True)
+            if (await store.lib_usage(ukey))[0] >= LIB_PER_USER: return out(err=f"ส่งเข้าคลังได้สูงสุด {LIB_PER_USER} รายการต่อคน")
+            iid = lib_id(kind, d, h)
+            it = {"id": iid, "kind": kind, "owner": ukey, "owner_name": uname, "name": name, "img": h, "data": d,
+                  "cat": lib_cat(d) if kind == "card" else "", "grade": int(d.get("grade", 0))}
+            new = await store.lib_add(it, full, thumb)
+            return out(ok=True, id=iid, new=new)
+    except Exception as e:
+        log.exception("lib error")
+        return out(err=f"เซิร์ฟเวอร์มีปัญหา ({type(e).__name__})")
+    return out(err="unknown op")
+
+
+def lib_id(kind, d, h):
+    """รหัสตามเนื้อหา: การ์ดเหมือนกันทุกอย่างจะมีแค่ใบเดียวในคลัง"""
+    return hashlib.sha1("|".join([kind, h] + [f"{k}={d.get(k, '')}" for k in sorted(LIB_FIELDS)]).encode("utf-8")).hexdigest()[:24]
 
 
 async def new_session(key, name):
@@ -470,6 +655,9 @@ async def handler(ws):
                     if auth_ops > 200:
                         await ws.close(); return
                     await send(ws, await handle_admin(msg))
+                    continue
+                if isinstance(op, str) and op.startswith("lib_"):
+                    await send(ws, await handle_lib(msg))
                     continue
                 if op in ("host", "join"):
                     uname = await auth_user(msg.get("auth"))
