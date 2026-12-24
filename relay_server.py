@@ -17,7 +17,9 @@ logging.getLogger("websockets").setLevel(logging.WARNING)
 
 CODE_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"     # ตัดตัวที่สับสน (0/O, 1/I)
 ROOM_TTL = 15 * 60          # ห้องที่ไม่มีใครอยู่เลยจะถูกลบหลัง 15 นาที (ไว้ให้ต่อกลับเข้าแมตช์เดิมได้)
-MAX_MSG = 64 * 1024 * 1024
+MAX_MSG = 16 * 1024 * 1024       # เกม v1.7+ ส่งชิ้นละ ~43KB (เผื่อเวอร์ชันเก่าที่ส่งรูปทั้งใบ) — เซิร์ฟเวอร์ฟรีมีแรมแค่ 512MB
+PEER_TIMEOUT = 30                # อีกฝั่งไม่รับข้อมูลเกินนี้ = สายตาย ตัดเฉพาะคนนั้น ไม่ลากอีกคนหลุดไปด้วย
+REG_PER_HOUR = int(os.environ.get("REGISTER_PER_HOUR", "15"))     # สมัครได้กี่บัญชีต่อ IP ต่อชั่วโมง (กันสแปม)
 MAX_ROOMS = 2000
 
 rooms = {}   # code -> Room
@@ -33,6 +35,7 @@ DB_URL = os.environ.get("DATABASE_URL", "").strip()
 SESSION_DAYS = 90
 PBKDF2_ITERS = 120_000
 fails = {}            # username_key -> [count, locked_until]
+regs = {}             # ip -> [เวลาที่สมัคร, ...]
 
 
 def norm_username(u):
@@ -124,6 +127,17 @@ class JsonStore:
         if self.data["sessions"].pop(tk, None) is not None:
             self._save()
 
+    async def touch_session(self, tk):
+        s = self.data["sessions"].get(tk)
+        if s and time.time() - s["created"] > 7 * 86400:
+            s["created"] = time.time(); self._save()
+
+    async def cleanup(self):
+        old = [t for t, s in self.data["sessions"].items() if time.time() - s["created"] > SESSION_DAYS * 86400]
+        for t in old: del self.data["sessions"][t]
+        if old: self._save()
+        return len(old)
+
     async def count_users(self):
         return len(self.data["users"])
 
@@ -158,8 +172,9 @@ class PgStore:
 
     async def init(self):
         import asyncpg
-        self.pool = await asyncpg.create_pool(self.url, min_size=0, max_size=4, max_inactive_connection_lifetime=60,
-                                              command_timeout=30)
+        if self.pool is None:
+            self.pool = await asyncpg.create_pool(self.url, min_size=0, max_size=4, max_inactive_connection_lifetime=60,
+                                                  command_timeout=30)
         await self._q("execute", """
             CREATE TABLE IF NOT EXISTS vg_users (
                 ukey TEXT PRIMARY KEY, name TEXT NOT NULL, salt TEXT NOT NULL, pw TEXT NOT NULL,
@@ -175,7 +190,8 @@ class PgStore:
     async def _q(self, kind, sql, *args):
         for attempt in range(3):       # Neon หลับ/ตัดการเชื่อมต่อ -> ลองใหม่
             try:
-                async with self.pool.acquire() as c:
+                if self.pool is None: raise RuntimeError("database not ready")
+                async with self.pool.acquire(timeout=30) as c:
                     return await getattr(c, kind)(sql, *args)
             except Exception as e:
                 if attempt == 2 or "unique" in str(e).lower() or "duplicate" in str(e).lower():
@@ -192,7 +208,8 @@ class PgStore:
             return True
         except Exception as e:
             if "unique" in str(e).lower() or "duplicate" in str(e).lower():
-                return False
+                u = await self.get_user(key)
+                return bool(u and u[1] == salt and u[2] == h)     # สายหลุดหลังบันทึกสำเร็จแล้วลองซ้ำ = ของเราเอง ไม่ใช่ชื่อซ้ำ
             raise
 
     async def add_session(self, tk, key):
@@ -202,6 +219,14 @@ class PgStore:
         r = await self._q("fetchrow", """SELECT u.ukey, u.name FROM vg_sessions s JOIN vg_users u ON u.ukey=s.ukey
                                          WHERE s.tok=$1 AND s.created > now() - ($2::text || ' days')::interval""", tk, str(SESSION_DAYS))
         return (r["ukey"], r["name"]) if r else None
+
+    async def touch_session(self, tk):
+        """ใช้งานอยู่เรื่อยๆ = ต่ออายุให้ (เขียนฐานข้อมูลอย่างมากสัปดาห์ละครั้ง)"""
+        await self._q("execute", "UPDATE vg_sessions SET created=now() WHERE tok=$1 AND created < now() - interval '7 days'", tk)
+
+    async def cleanup(self):
+        r = await self._q("execute", "DELETE FROM vg_sessions WHERE created < now() - ($1::text || ' days')::interval", str(SESSION_DAYS))
+        return int(r.split()[-1])
 
     async def del_session(self, tk):
         await self._q("execute", "DELETE FROM vg_sessions WHERE tok=$1", tk)
@@ -272,11 +297,12 @@ async def handle_admin(msg):
     return {"op": "admin_err", "msg": "unknown op"}
 
 
-async def handle_auth(msg):
+async def handle_auth(msg, ip=""):
     op = msg.get("op")
     try:
         if op == "session":
             r = await store.get_session(token_key(msg.get("token", "")))
+            if r: await store.touch_session(token_key(msg.get("token", "")))
             return {"op": "auth_ok", "username": r[1], "token": msg.get("token"), "admin": r[0] in _admins()} if r else {"op": "auth_err", "msg": "เซสชันหมดอายุ กรุณาเข้าสู่ระบบใหม่", "expired": True}
         if op == "logout":
             await store.del_session(token_key(msg.get("token", "")))
@@ -291,6 +317,10 @@ async def handle_auth(msg):
                 return {"op": "auth_err", "msg": "รหัสผ่านต้องยาว 6-64 ตัวอักษร"}
             if await store.get_user(key):
                 return {"op": "auth_err", "msg": f"ชื่อ '{name}' มีคนใช้แล้ว ลองชื่ออื่น"}
+            mine = regs[ip] = [t for t in regs.get(ip, []) if time.time() - t < 3600]
+            if len(mine) >= REG_PER_HOUR:
+                return {"op": "auth_err", "msg": "สมัครหลายบัญชีเกินไป รอสักชั่วโมงแล้วลองใหม่"}
+            mine.append(time.time())
             salt = secrets.token_hex(16)
             h = await asyncio.to_thread(hash_pw, pw, salt)
             if not await store.create_user(key, name, salt, h):
@@ -367,6 +397,47 @@ async def send(ws, obj):
         pass
 
 
+async def relay_to(peer, raw):
+    """ส่งต่อข้อความ ถ้าอีกฝั่งสายตาย (ไม่รับข้อมูล) ให้ตัดเฉพาะฝั่งนั้น"""
+    try:
+        await asyncio.wait_for(peer.send(raw), PEER_TIMEOUT)
+    except asyncio.TimeoutError:
+        log.info("peer stalled, dropping")
+        bg(peer.close())
+        try: peer.transport.abort()
+        except Exception: pass
+    except Exception:
+        pass
+
+
+_bg = set()
+def bg(coro):
+    """งานเบื้องหลัง (เก็บ reference ไว้ ไม่ให้ Python ทิ้งกลางคัน)"""
+    t = asyncio.create_task(coro)
+    _bg.add(t); t.add_done_callback(_bg.discard)
+
+
+def client_ip(ws):
+    try:
+        xf = ws.request.headers.get("X-Forwarded-For", "")
+        return xf.split(",")[0].strip() or str(ws.remote_address[0])
+    except Exception:
+        return "?"
+
+
+async def leave_room(ws, room, role):
+    if role == "host" and room.host is ws:
+        room.host = None
+        if room.idle_since is None: room.idle_since = time.time()
+        await send(room.guest, {"op": "peer_left"})
+    elif role == "guest" and room.guest is ws:
+        room.guest = None
+        if room.idle_since is None: room.idle_since = time.time()
+        await send(room.host, {"op": "peer_left"})
+    if room.host is None and room.guest is None and room.empty_since is None:
+        room.empty_since = time.time()
+
+
 async def pair_if_ready(room):
     if room.host and room.guest:
         room.idle_since = None
@@ -385,12 +456,14 @@ async def handler(ws):
                     msg = json.loads(raw)
                 except ValueError:
                     continue
+                if not isinstance(msg, dict):
+                    continue
                 op = msg.get("op")
                 if op in ("register", "login", "session", "logout"):
                     auth_ops += 1
                     if auth_ops > 30:
                         await send(ws, {"op": "auth_err", "msg": "ลองบ่อยเกินไป"}); await ws.close(); return
-                    await send(ws, await handle_auth(msg))
+                    await send(ws, await handle_auth(msg, client_ip(ws)))
                     continue
                 if op in ("admin_list", "admin_reset", "admin_delete"):
                     auth_ops += 1
@@ -403,6 +476,9 @@ async def handler(ws):
                     if not uname:
                         await send(ws, {"op": "error", "msg": "กรุณาเข้าสู่ระบบใหม่ (เซสชันหมดอายุ)", "auth": True}); continue
                     msg["name"] = uname
+                    if room is not None:              # สายเดียวกันย้ายห้อง: ออกจากห้องเก่าให้เรียบร้อยก่อน ห้องจะได้ไม่ค้าง
+                        await leave_room(ws, room, role)
+                        room, role = None, None
                 if op == "list":
                     lst = [r.info() for r in rooms.values() if r.public and r.host is not None and r.guest is None and not r.started]
                     lst.sort(key=lambda d: d["age"])
@@ -416,12 +492,15 @@ async def handler(ws):
                         old = r.host
                         r.host, r.host_name, r.empty_since = ws, name, None
                         if old is not None and old is not ws:
-                            await old.close()
+                            bg(old.close())     # ปิดเบื้องหลัง ไม่ให้คนที่ต่อกลับต้องรอสายเก่า
                     elif not r and code and code in closed_codes:
                         await send(ws, {"op": "error", "msg": f"ห้อง {code} ถูกปิดไปแล้ว (ไม่มีคนเล่นเกิน 1 ชั่วโมง) — สร้างห้องใหม่ได้เลย"}); continue
                     elif not r and code and token and len(code) in (4, 6):
                         r = Room(code, str(token), name, bool(msg.get("public", True)))   # สร้างห้องเดิมขึ้นใหม่หลังหมดอายุ
                         r.host = ws; rooms[code] = r
+                        peer_name = str(msg.get("peer") or "")[:20]
+                        if peer_name:                 # แมตช์ค้างอยู่: จองที่ไว้ให้คู่แข่งคนเดิม
+                            r.started, r.guest_name = True, peer_name
                     else:
                         if len(rooms) >= MAX_ROOMS:
                             await send(ws, {"op": "error", "msg": "เซิร์ฟเวอร์เต็ม ลองใหม่ภายหลัง"}); continue
@@ -438,52 +517,54 @@ async def handler(ws):
                         why = " (ห้องถูกปิดเพราะไม่มีคนเล่นเกิน 1 ชั่วโมง)" if code in closed_codes else ""
                         await send(ws, {"op": "error", "msg": f"ไม่พบห้อง {code}{why}"}); continue
                     name = str(msg.get("name", "Guest"))[:20]
+                    if r.guest_name and name != r.guest_name and (r.guest is not None or r.started):
+                        await send(ws, {"op": "error", "msg": "ห้องนี้เต็มแล้ว" if r.guest is not None else "ห้องนี้กำลังเล่นค้างอยู่กับคนอื่น"}); continue
                     if r.guest is not None and r.guest is not ws:
-                        if r.guest_name and name != r.guest_name and r.started:
-                            await send(ws, {"op": "error", "msg": "ห้องนี้เต็มแล้ว"}); continue
                         old = r.guest
                         r.guest = None
-                        await old.close()           # คนเดิมต่อกลับเข้ามาใหม่ ให้แทนที่ของเก่า
-                    r.guest, r.guest_name, r.empty_since, r.idle_since = ws, name, None, None
+                        bg(old.close())           # คนเดิมต่อกลับเข้ามาใหม่ ให้แทนที่ของเก่า
+                    r.guest, r.guest_name, r.empty_since = ws, name, None
                     room, role = r, "guest"
                     await send(ws, {"op": "joined", "code": r.code, "host": r.host_name, "host_online": r.host is not None})
                     await pair_if_ready(r)
                 continue
             # ข้อความเกม -> ส่งต่อให้อีกฝั่ง
             if room is not None:
-                if isinstance(raw, str) and len(raw) < 4000 and ('"start"' in raw or '"leave"' in raw):
-                    try:
-                        _t = json.loads(raw).get("t")
-                        if _t == "start": room.started = True          # เริ่มแมตช์แล้ว: ไม่โชว์ในรายการห้อง
-                        elif _t == "leave": room.started = False
-                    except Exception:
-                        pass
+                if isinstance(raw, str):
+                    head = raw[:24].replace(" ", "")
+                    if head.startswith('{"t":"start"'): room.started = True          # เริ่มแมตช์แล้ว: ไม่โชว์ในรายการห้อง
+                    elif head.startswith('{"t":"leave"'): room.started = False
                 peer = room.guest if role == "host" else room.host
                 if peer is not None:
-                    try:
-                        await peer.send(raw)
-                    except Exception:
-                        pass
+                    await relay_to(peer, raw)
     except Exception as e:
         log.info("conn error: %s", e)
     finally:
         if room is not None:
-            if role == "host" and room.host is ws:
-                room.host = None
-                if room.idle_since is None: room.idle_since = time.time()
-                await send(room.guest, {"op": "peer_left"})
-            elif role == "guest" and room.guest is ws:
-                room.guest = None
-                room.idle_since = time.time()
-                await send(room.host, {"op": "peer_left"})
-            if room.host is None and room.guest is None:
-                room.empty_since = time.time()
+            await leave_room(ws, room, role)
 
 
 async def janitor():
+    last_clean = 0
     while True:
         await asyncio.sleep(min(30, max(1, IDLE_LIMIT // 4)))
+        try:
+            await sweep()
+        except Exception:
+            log.exception("sweep error")          # พลาดรอบเดียว รอบหน้าทำต่อ (เดิมถ้าพังจะหยุดเก็บห้องไปตลอด)
+        if time.time() - last_clean > 86400:      # วันละครั้ง: ลบเซสชันหมดอายุ ฐานข้อมูลไม่บวม
+            last_clean = time.time()
+            try:
+                n = await store.cleanup()
+                if n: log.info("removed %d expired sessions", n)
+            except Exception as e:
+                log.info("cleanup skipped: %s", e)
+
+
+async def sweep():
         now = time.time()
+        for k in [k for k, f in fails.items() if f[1] < now - 3600 and len(fails) > 500]: del fails[k]
+        for k in [k for k, v in regs.items() if not v or now - v[-1] > 3600]: del regs[k]
         for code in [c for c, r in rooms.items() if r.empty_since and now - r.empty_since > ROOM_TTL]:
             rooms.pop(code, None)
         # ห้องที่ไม่มีคู่เล่นครบ 2 คนเกิน 1 ชั่วโมง (รอคนเข้าไม่มา / อีกคนออกกลางคันไปแล้ว) -> ปิดทิ้ง
@@ -492,14 +573,19 @@ async def janitor():
             closed_codes[code] = now
             for w in (r.host, r.guest):
                 if w is not None:
-                    await send(w, {"op": "error", "msg": "ห้องถูกปิดเพราะไม่มีคนเล่นเกิน 1 ชั่วโมง — สร้างห้องใหม่ได้เลย", "closed": True})
-                    try:
-                        await w.close()
-                    except Exception:
-                        pass
+                    bg(say_closed(w))
             log.info("closed idle room %s", code)
         for code in [c for c, t in closed_codes.items() if now - t > 6 * 3600]:
             closed_codes.pop(code, None)
+
+
+async def say_closed(w):
+    try:
+        await asyncio.wait_for(w.send(json.dumps({"op": "error", "msg": "ห้องถูกปิดเพราะไม่มีคนเล่นเกิน 1 ชั่วโมง — สร้างห้องใหม่ได้เลย", "closed": True}, ensure_ascii=False)), 10)
+    except Exception:
+        pass
+    try: await w.close()
+    except Exception: pass
 
 
 UPDATE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "update")
@@ -642,11 +728,24 @@ async def http_routes(connection, request):
     return _resp(404, "not found", "text/plain")
 
 
+async def retry_store():
+    while True:
+        await asyncio.sleep(10)
+        try:
+            await store.init(); return
+        except Exception as e:
+            log.error("database still not ready (%s)", type(e).__name__)
+
+
 async def main():
     port = int(os.environ.get("PORT", "8765"))
-    await store.init()
-    asyncio.create_task(janitor())
-    async with serve(handler, "0.0.0.0", port, max_size=MAX_MSG, ping_interval=20, ping_timeout=30,
+    try:
+        await store.init()
+    except Exception as e:                    # ฐานข้อมูลยังไม่ตื่น: เปิดเซิร์ฟเวอร์ไปก่อน แล้วลองต่อใหม่เบื้องหลัง
+        log.error("database not ready (%s) - will retry", type(e).__name__)
+        bg(retry_store())
+    bg(janitor())
+    async with serve(handler, "0.0.0.0", port, max_size=MAX_MSG, ping_interval=20, ping_timeout=60,
                      process_request=http_routes, compression=None):
         log.info("relay listening on %s", port)
         await asyncio.Future()
