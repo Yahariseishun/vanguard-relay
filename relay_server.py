@@ -345,7 +345,7 @@ store = PgStore(DB_URL) if DB_URL else JsonStore()
 LIB_MAX_MB = int(os.environ.get("LIB_MAX_MB", "380"))        # Neon ฟรีให้ 0.5GB เผื่อที่ให้บัญชีผู้ใช้
 LIB_PER_USER = 3000
 LIB_FIELDS = {"name": str, "power": int, "shield": int, "grade": int, "critical": int, "type": str, "trigger_type": str,
-              "trigger_pow": int, "zone": str, "persona": bool, "sentinel": bool}
+              "trigger_pow": int, "zone": str, "persona": bool, "sentinel": bool, "gift": str}
 _tok_cache = {}          # token hash -> (หมดอายุ, ukey, ชื่อ)
 _usage = [0.0, 0]
 
@@ -358,6 +358,7 @@ def lib_cat(d):
     if d.get("persona"): c.append("persona")
     if z == "Ride Deck": c.append("ride")
     if z == "G Zone": c.append("gz")
+    if d.get("gift"): c.append("gift")
     return "|" + "|".join(x for x in c if x) + "|"
 
 
@@ -414,6 +415,7 @@ async def handle_lib(msg):
                 if tp is int: d[k] = max(-9999999, min(9999999, int(v)))
                 elif tp is bool: d[k] = bool(v)
                 else: d[k] = "".join(ch for ch in str(v) if ch.isprintable())[:60]
+            if d.get("gift") not in ("protect", "force", "accel"): d.pop("gift", None)
             if kind == "sleeve": d = {}
             name = (d.get("name") or "".join(ch for ch in str(raw.get("name") or "") if ch.isprintable())[:40]).strip() or ("สลีฟ" if kind == "sleeve" else "Card")
             full, thumb = base64.b64decode(msg.get("full") or ""), base64.b64decode(msg.get("thumb") or "")
@@ -439,7 +441,7 @@ async def handle_lib(msg):
 
 def lib_id(kind, d, h):
     """รหัสตามเนื้อหา: การ์ดเหมือนกันทุกอย่างจะมีแค่ใบเดียวในคลัง"""
-    return hashlib.sha1("|".join([kind, h] + [f"{k}={d.get(k, '')}" for k in sorted(LIB_FIELDS)]).encode("utf-8")).hexdigest()[:24]
+    return hashlib.sha1("|".join([kind, h] + [f"{k}={d.get(k, '')}" for k in sorted(LIB_FIELDS) if k != "gift" or d.get(k)]).encode("utf-8")).hexdigest()[:24]
 
 
 async def new_session(key, name):

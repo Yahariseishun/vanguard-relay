@@ -1,8 +1,8 @@
 {
- "version": "1.8.0",
- "notes": "สลีฟ, คลังรวม LIBRARY, เลือกการ์ดกลับเข้ากอง, สุ่มคนเริ่ม, Persona Ride ใหม่ และแก้บั๊ก Bind Zone",
- "size": 1501479,
- "sha256": "1190fe2ef71fe572d89d5eaf493ed69dbb42529f59ed8e574ef7cfee00dba3c5",
- "released": "2026-12-24 19:12",
+ "version": "1.9.1",
+ "notes": "มาร์กเกอร์ Protect/Force/Accel, จิ้มเลือก/โจมตีมีลูกศร, ปุ่ม Persona, Remove ใช้ร่วมกัน, ตัวนับทริกเกอร์",
+ "size": 1998851,
+ "sha256": "36321f6674d1015131e48aae2c6a31661d6ed6263e8cf7174ddee0a78b9368e4",
+ "released": "2026-12-24 21:27",
  "download_url": ""
 }
