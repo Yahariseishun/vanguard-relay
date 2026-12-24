@@ -1,0 +1,8 @@
+services:
+  - type: web
+    name: vanguard-relay
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: python relay_server.py
+    healthCheckPath: /health

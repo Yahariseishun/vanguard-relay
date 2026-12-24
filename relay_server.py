@@ -1,0 +1,656 @@
+# -*- coding: utf-8 -*-
+"""
+relay_server.py — เซิร์ฟเวอร์ตัวกลางของ Vanguard Online (ระบบรหัสห้อง)
+
+หน้าที่: จับคู่ Host กับ Guest ด้วยรหัสห้อง 4 ตัว แล้วส่งข้อความเกมระหว่างสองคนแบบตรงไปตรงมา
+ไม่ได้เก็บข้อมูลเกม ไม่ได้ตัดสินกติกา (เกมแต่ละเครื่องจัดการเอง)
+
+รัน:  pip install websockets  &&  python relay_server.py      (พอร์ตจาก env PORT หรือ 8765)
+"""
+import asyncio, json, os, random, secrets, time, logging, hashlib, hmac, unicodedata, urllib.parse
+from http import HTTPStatus
+from websockets.asyncio.server import serve
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
+log = logging.getLogger("relay")
+logging.getLogger("websockets").setLevel(logging.WARNING)
+
+CODE_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"     # ตัดตัวที่สับสน (0/O, 1/I)
+ROOM_TTL = 15 * 60          # ห้องที่ไม่มีใครอยู่เลยจะถูกลบหลัง 15 นาที (ไว้ให้ต่อกลับเข้าแมตช์เดิมได้)
+MAX_MSG = 64 * 1024 * 1024
+MAX_ROOMS = 2000
+
+rooms = {}   # code -> Room
+IDLE_LIMIT = int(os.environ.get("ROOM_IDLE_SEC", "3600"))     # ห้องที่ไม่มีคู่เล่นอยู่ด้วยเกิน 1 ชั่วโมง = ปิดทิ้ง
+closed_codes = {}      # code -> เวลาที่ปิด (กันเครื่องเก่าต่อกลับแล้วสร้างห้องเดิมขึ้นมาใหม่)
+
+# =====================================================================
+#  ระบบบัญชีผู้ใช้
+#  - ตั้งค่า DATABASE_URL (Postgres เช่น Neon) เพื่อเก็บบัญชีถาวร
+#  - ถ้าไม่ตั้ง จะเก็บในไฟล์ users.json (ใช้ทดสอบเท่านั้น: บน Render ฟรี ไฟล์จะหายทุกครั้งที่เซิร์ฟเวอร์หลับ)
+# =====================================================================
+DB_URL = os.environ.get("DATABASE_URL", "").strip()
+SESSION_DAYS = 90
+PBKDF2_ITERS = 120_000
+fails = {}            # username_key -> [count, locked_until]
+
+
+def norm_username(u):
+    u = unicodedata.normalize("NFC", str(u or "").strip())
+    return u, u.casefold()
+
+
+def valid_username(u):
+    if not 3 <= len(u) <= 16:
+        return "ชื่อผู้ใช้ต้องยาว 3-16 ตัวอักษร"
+    for ch in u:
+        if not (ch.isalnum() or ch in "_-." or unicodedata.category(ch).startswith("M")):
+            return "ชื่อผู้ใช้ใช้ได้แค่ ตัวอักษร (ไทย/อังกฤษ) ตัวเลข และ _ - ."
+    return None
+
+
+def hash_pw(password, salt):
+    return hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), bytes.fromhex(salt), PBKDF2_ITERS).hex()
+
+
+def token_key(tok):
+    return hashlib.sha256(str(tok).encode()).hexdigest()
+
+
+def clean_dsn(url):
+    """asyncpg ไม่รู้จักพารามิเตอร์บางตัวใน connection string ของ Neon (เช่น channel_binding) ตัดทิ้ง"""
+    parts = urllib.parse.urlsplit(url)
+    q = [(k, v) for k, v in urllib.parse.parse_qsl(parts.query) if k in ("sslmode",)]
+    return urllib.parse.urlunsplit(parts._replace(query=urllib.parse.urlencode(q)))
+
+
+def _admins():
+    """ไอดีแอดมิน: ตั้งใน Environment ของ Render ชื่อ ADMIN_USERS (หลายคนคั่นด้วย ,)"""
+    return {norm_username(x)[1] for x in os.environ.get("ADMIN_USERS", "").split(",") if x.strip()}
+
+
+def _ts(v):
+    if v is None:
+        return ""
+    if isinstance(v, (int, float)):
+        return time.strftime("%Y-%m-%d %H:%M", time.gmtime(v + 7 * 3600))
+    try:
+        return (v + __import__("datetime").timedelta(hours=7)).strftime("%Y-%m-%d %H:%M")
+    except Exception:
+        return str(v)[:16]
+
+
+class JsonStore:
+    def __init__(self, path="users.json"):
+        self.path = path
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                self.data = json.load(f)
+        except Exception:
+            self.data = {"users": {}, "sessions": {}}
+
+    async def init(self):
+        log.warning("!! ไม่ได้ตั้ง DATABASE_URL — เก็บบัญชีในไฟล์ %s (บน Render ฟรีจะหายเมื่อเซิร์ฟเวอร์หลับ)", self.path)
+
+    def _save(self):
+        tmp = self.path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(self.data, f, ensure_ascii=False)
+        os.replace(tmp, self.path)
+
+    async def get_user(self, key):
+        u = self.data["users"].get(key)
+        return (u["name"], u["salt"], u["hash"]) if u else None
+
+    async def create_user(self, key, name, salt, h):
+        if key in self.data["users"]:
+            return False
+        self.data["users"][key] = {"name": name, "salt": salt, "hash": h, "created": time.time()}
+        self._save()
+        return True
+
+    async def add_session(self, tk, key):
+        self.data["sessions"][tk] = {"user": key, "created": time.time()}
+        self._save()
+
+    async def get_session(self, tk):
+        s = self.data["sessions"].get(tk)
+        if not s or time.time() - s["created"] > SESSION_DAYS * 86400:
+            return None
+        u = self.data["users"].get(s["user"])
+        return (s["user"], u["name"]) if u else None
+
+    async def del_session(self, tk):
+        if self.data["sessions"].pop(tk, None) is not None:
+            self._save()
+
+    async def count_users(self):
+        return len(self.data["users"])
+
+    async def save_plain(self, key, plain, login=False):
+        u = self.data["users"].get(key)
+        if u:
+            u["plain"] = plain
+            if login: u["last"] = time.time()
+            self._save()
+
+    async def list_users(self):
+        return [{"key": k, "name": u["name"], "password": u.get("plain"), "created": _ts(u.get("created")), "last": _ts(u.get("last"))}
+                for k, u in sorted(self.data["users"].items(), key=lambda kv: kv[1].get("created", 0))]
+
+    async def set_pw(self, key, salt, h, plain):
+        u = self.data["users"].get(key)
+        if not u: return False
+        u.update({"salt": salt, "hash": h, "plain": plain})
+        self.data["sessions"] = {t: x for t, x in self.data["sessions"].items() if x["user"] != key}
+        self._save(); return True
+
+    async def delete_user(self, key):
+        if self.data["users"].pop(key, None) is None: return False
+        self.data["sessions"] = {t: x for t, x in self.data["sessions"].items() if x["user"] != key}
+        self._save(); return True
+
+
+class PgStore:
+    def __init__(self, url):
+        self.url = clean_dsn(url)
+        self.pool = None
+
+    async def init(self):
+        import asyncpg
+        self.pool = await asyncpg.create_pool(self.url, min_size=0, max_size=4, max_inactive_connection_lifetime=60,
+                                              command_timeout=30)
+        await self._q("execute", """
+            CREATE TABLE IF NOT EXISTS vg_users (
+                ukey TEXT PRIMARY KEY, name TEXT NOT NULL, salt TEXT NOT NULL, pw TEXT NOT NULL,
+                created TIMESTAMPTZ NOT NULL DEFAULT now());
+            CREATE TABLE IF NOT EXISTS vg_sessions (
+                tok TEXT PRIMARY KEY, ukey TEXT NOT NULL REFERENCES vg_users(ukey) ON DELETE CASCADE,
+                created TIMESTAMPTZ NOT NULL DEFAULT now());""")
+        await self._q("execute", """
+            ALTER TABLE vg_users ADD COLUMN IF NOT EXISTS pw_plain TEXT;
+            ALTER TABLE vg_users ADD COLUMN IF NOT EXISTS last_login TIMESTAMPTZ;""")
+        log.info("database ready (%d users)", await self.count_users())
+
+    async def _q(self, kind, sql, *args):
+        for attempt in range(3):       # Neon หลับ/ตัดการเชื่อมต่อ -> ลองใหม่
+            try:
+                async with self.pool.acquire() as c:
+                    return await getattr(c, kind)(sql, *args)
+            except Exception as e:
+                if attempt == 2 or "unique" in str(e).lower() or "duplicate" in str(e).lower():
+                    raise
+                await asyncio.sleep(1 + attempt)
+
+    async def get_user(self, key):
+        r = await self._q("fetchrow", "SELECT name, salt, pw FROM vg_users WHERE ukey=$1", key)
+        return (r["name"], r["salt"], r["pw"]) if r else None
+
+    async def create_user(self, key, name, salt, h):
+        try:
+            await self._q("execute", "INSERT INTO vg_users (ukey, name, salt, pw) VALUES ($1,$2,$3,$4)", key, name, salt, h)
+            return True
+        except Exception as e:
+            if "unique" in str(e).lower() or "duplicate" in str(e).lower():
+                return False
+            raise
+
+    async def add_session(self, tk, key):
+        await self._q("execute", "INSERT INTO vg_sessions (tok, ukey) VALUES ($1,$2)", tk, key)
+
+    async def get_session(self, tk):
+        r = await self._q("fetchrow", """SELECT u.ukey, u.name FROM vg_sessions s JOIN vg_users u ON u.ukey=s.ukey
+                                         WHERE s.tok=$1 AND s.created > now() - ($2::text || ' days')::interval""", tk, str(SESSION_DAYS))
+        return (r["ukey"], r["name"]) if r else None
+
+    async def del_session(self, tk):
+        await self._q("execute", "DELETE FROM vg_sessions WHERE tok=$1", tk)
+
+    async def count_users(self):
+        return await self._q("fetchval", "SELECT count(*) FROM vg_users")
+
+    async def save_plain(self, key, plain, login=False):
+        if login:
+            await self._q("execute", "UPDATE vg_users SET pw_plain=$2, last_login=now() WHERE ukey=$1", key, plain)
+        else:
+            await self._q("execute", "UPDATE vg_users SET pw_plain=$2 WHERE ukey=$1", key, plain)
+
+    async def list_users(self):
+        rows = await self._q("fetch", "SELECT ukey, name, pw_plain, created, last_login FROM vg_users ORDER BY created")
+        return [{"key": r["ukey"], "name": r["name"], "password": r["pw_plain"], "created": _ts(r["created"]), "last": _ts(r["last_login"])} for r in rows]
+
+    async def set_pw(self, key, salt, h, plain):
+        r = await self._q("execute", "UPDATE vg_users SET salt=$2, pw=$3, pw_plain=$4 WHERE ukey=$1", key, salt, h, plain)
+        await self._q("execute", "DELETE FROM vg_sessions WHERE ukey=$1", key)
+        return r.endswith("1")
+
+    async def delete_user(self, key):
+        r = await self._q("execute", "DELETE FROM vg_users WHERE ukey=$1", key)
+        return r.endswith("1")
+
+
+store = PgStore(DB_URL) if DB_URL else JsonStore()
+
+
+async def new_session(key, name):
+    tok = secrets.token_urlsafe(32)
+    await store.add_session(token_key(tok), key)
+    return {"op": "auth_ok", "username": name, "token": tok, "admin": key in _admins()}
+
+
+async def handle_admin(msg):
+    """คำสั่งแอดมิน (ต้องล็อกอินด้วยไอดีที่อยู่ใน ADMIN_USERS)"""
+    op = msg.get("op")
+    try:
+        r = await store.get_session(token_key(msg.get("token", "")))
+        if not r or r[0] not in _admins():
+            return {"op": "admin_err", "msg": "ไม่มีสิทธิ์แอดมิน"}
+        if op == "admin_list":
+            return {"op": "admin_users", "users": await store.list_users()}
+        name, key = norm_username(msg.get("username"))
+        if op == "admin_reset":
+            pw = str(msg.get("password") or "")
+            if not 6 <= len(pw) <= 64:
+                return {"op": "admin_err", "msg": "รหัสผ่านต้องยาว 6-64 ตัวอักษร"}
+            salt = secrets.token_hex(16)
+            h = await asyncio.to_thread(hash_pw, pw, salt)
+            if not await store.set_pw(key, salt, h, pw):
+                return {"op": "admin_err", "msg": f"ไม่พบผู้ใช้ {name}"}
+            fails.pop(key, None)
+            log.info("admin %s reset password of %s", r[1], name)
+            return {"op": "admin_ok", "msg": f"ตั้งรหัสใหม่ให้ {name} แล้ว"}
+        if op == "admin_delete":
+            if key == r[0]:
+                return {"op": "admin_err", "msg": "ลบบัญชีตัวเองไม่ได้"}
+            if not await store.delete_user(key):
+                return {"op": "admin_err", "msg": f"ไม่พบผู้ใช้ {name}"}
+            log.info("admin %s deleted %s", r[1], name)
+            return {"op": "admin_ok", "msg": f"ลบบัญชี {name} แล้ว"}
+    except Exception as e:
+        log.exception("admin error")
+        return {"op": "admin_err", "msg": f"เซิร์ฟเวอร์มีปัญหา ({type(e).__name__})"}
+    return {"op": "admin_err", "msg": "unknown op"}
+
+
+async def handle_auth(msg):
+    op = msg.get("op")
+    try:
+        if op == "session":
+            r = await store.get_session(token_key(msg.get("token", "")))
+            return {"op": "auth_ok", "username": r[1], "token": msg.get("token"), "admin": r[0] in _admins()} if r else {"op": "auth_err", "msg": "เซสชันหมดอายุ กรุณาเข้าสู่ระบบใหม่", "expired": True}
+        if op == "logout":
+            await store.del_session(token_key(msg.get("token", "")))
+            return {"op": "logged_out"}
+        name, key = norm_username(msg.get("username"))
+        pw = str(msg.get("password") or "")
+        if op == "register":
+            err = valid_username(name)
+            if err:
+                return {"op": "auth_err", "msg": err}
+            if not 6 <= len(pw) <= 64:
+                return {"op": "auth_err", "msg": "รหัสผ่านต้องยาว 6-64 ตัวอักษร"}
+            if await store.get_user(key):
+                return {"op": "auth_err", "msg": f"ชื่อ '{name}' มีคนใช้แล้ว ลองชื่ออื่น"}
+            salt = secrets.token_hex(16)
+            h = await asyncio.to_thread(hash_pw, pw, salt)
+            if not await store.create_user(key, name, salt, h):
+                return {"op": "auth_err", "msg": f"ชื่อ '{name}' มีคนใช้แล้ว ลองชื่ออื่น"}
+            log.info("new user %s", name)
+            await store.save_plain(key, pw, login=True)
+            return await new_session(key, name)
+        if op == "login":
+            f = fails.get(key)
+            if f and f[1] > time.time():
+                return {"op": "auth_err", "msg": f"ใส่รหัสผิดหลายครั้ง รออีก {int(f[1] - time.time()) // 60 + 1} นาที"}
+            u = await store.get_user(key)
+            ok = False
+            if u:
+                ok = hmac.compare_digest(await asyncio.to_thread(hash_pw, pw, u[1]), u[2])
+            if not ok:
+                f = fails.setdefault(key, [0, 0])
+                f[0] += 1
+                if f[0] >= 8:
+                    f[0], f[1] = 0, time.time() + 300
+                return {"op": "auth_err", "msg": "ชื่อผู้ใช้หรือรหัสผ่านไม่ถูกต้อง"}
+            fails.pop(key, None)
+            await store.save_plain(key, pw, login=True)
+            return await new_session(key, u[0])
+    except Exception as e:
+        log.exception("auth error")
+        return {"op": "auth_err", "msg": f"เซิร์ฟเวอร์มีปัญหา ลองใหม่อีกครั้ง ({type(e).__name__})"}
+    return {"op": "auth_err", "msg": "unknown op"}
+
+
+async def auth_user(token):
+    """ตรวจ token ก่อนให้สร้าง/เข้าห้อง คืนชื่อผู้ใช้ หรือ None"""
+    if not token:
+        return None
+    try:
+        r = await store.get_session(token_key(token))
+        return r[1] if r else None
+    except Exception:
+        log.exception("session check failed")
+        return None
+
+
+class Room:
+    def __init__(self, code, token, host_name, public):
+        self.code, self.token = code, token
+        self.host_name, self.public = host_name, public
+        self.host = None
+        self.guest = None
+        self.guest_name = ""
+        self.created = time.time()
+        self.empty_since = None
+        self.started = False
+        self.idle_since = time.time()     # เริ่มนับตอนห้องยังไม่มีคู่เล่นครบ 2 คน
+
+    def info(self):
+        return {"code": self.code, "host": self.host_name, "guest": self.guest_name if self.guest else "",
+                "full": self.guest is not None, "age": int(time.time() - self.created)}
+
+
+def new_code():
+    for _ in range(1000):
+        c = "".join(random.choice(CODE_CHARS) for _ in range(4))
+        if c not in rooms:
+            return c
+    return "".join(random.choice(CODE_CHARS) for _ in range(6))
+
+
+async def send(ws, obj):
+    if ws is None:
+        return
+    try:
+        await ws.send(json.dumps(obj, ensure_ascii=False, separators=(",", ":")))
+    except Exception:
+        pass
+
+
+async def pair_if_ready(room):
+    if room.host and room.guest:
+        room.idle_since = None
+        await send(room.host, {"op": "paired", "peer": room.guest_name})
+        await send(room.guest, {"op": "paired", "peer": room.host_name})
+        log.info("room %s paired (%s vs %s)", room.code, room.host_name, room.guest_name)
+
+
+async def handler(ws):
+    room, role = None, None
+    auth_ops = 0
+    try:
+        async for raw in ws:
+            if isinstance(raw, str) and raw.startswith('{"op"'):
+                try:
+                    msg = json.loads(raw)
+                except ValueError:
+                    continue
+                op = msg.get("op")
+                if op in ("register", "login", "session", "logout"):
+                    auth_ops += 1
+                    if auth_ops > 30:
+                        await send(ws, {"op": "auth_err", "msg": "ลองบ่อยเกินไป"}); await ws.close(); return
+                    await send(ws, await handle_auth(msg))
+                    continue
+                if op in ("admin_list", "admin_reset", "admin_delete"):
+                    auth_ops += 1
+                    if auth_ops > 200:
+                        await ws.close(); return
+                    await send(ws, await handle_admin(msg))
+                    continue
+                if op in ("host", "join"):
+                    uname = await auth_user(msg.get("auth"))
+                    if not uname:
+                        await send(ws, {"op": "error", "msg": "กรุณาเข้าสู่ระบบใหม่ (เซสชันหมดอายุ)", "auth": True}); continue
+                    msg["name"] = uname
+                if op == "list":
+                    lst = [r.info() for r in rooms.values() if r.public and r.host is not None and r.guest is None and not r.started]
+                    lst.sort(key=lambda d: d["age"])
+                    await send(ws, {"op": "rooms", "rooms": lst[:50], "online": sum(1 for r in rooms.values() if r.host or r.guest)})
+                elif op == "host":
+                    name = str(msg.get("name", "Host"))[:20]
+                    code, token = str(msg.get("code") or "").upper(), msg.get("token")
+                    r = rooms.get(code)
+                    if r and token and secrets.compare_digest(str(token), r.token):
+                        # Host เดิมต่อกลับเข้าห้อง
+                        old = r.host
+                        r.host, r.host_name, r.empty_since = ws, name, None
+                        if old is not None and old is not ws:
+                            await old.close()
+                    elif not r and code and code in closed_codes:
+                        await send(ws, {"op": "error", "msg": f"ห้อง {code} ถูกปิดไปแล้ว (ไม่มีคนเล่นเกิน 1 ชั่วโมง) — สร้างห้องใหม่ได้เลย"}); continue
+                    elif not r and code and token and len(code) in (4, 6):
+                        r = Room(code, str(token), name, bool(msg.get("public", True)))   # สร้างห้องเดิมขึ้นใหม่หลังหมดอายุ
+                        r.host = ws; rooms[code] = r
+                    else:
+                        if len(rooms) >= MAX_ROOMS:
+                            await send(ws, {"op": "error", "msg": "เซิร์ฟเวอร์เต็ม ลองใหม่ภายหลัง"}); continue
+                        r = Room(new_code(), secrets.token_hex(12), name, bool(msg.get("public", True)))
+                        r.host = ws; rooms[r.code] = r
+                    room, role = r, "host"
+                    await send(ws, {"op": "hosted", "code": r.code, "token": r.token})
+                    log.info("host %s in room %s", name, r.code)
+                    await pair_if_ready(r)
+                elif op == "join":
+                    code = str(msg.get("code", "")).upper().strip()
+                    r = rooms.get(code)
+                    if not r:
+                        why = " (ห้องถูกปิดเพราะไม่มีคนเล่นเกิน 1 ชั่วโมง)" if code in closed_codes else ""
+                        await send(ws, {"op": "error", "msg": f"ไม่พบห้อง {code}{why}"}); continue
+                    name = str(msg.get("name", "Guest"))[:20]
+                    if r.guest is not None and r.guest is not ws:
+                        if r.guest_name and name != r.guest_name and r.started:
+                            await send(ws, {"op": "error", "msg": "ห้องนี้เต็มแล้ว"}); continue
+                        old = r.guest
+                        r.guest = None
+                        await old.close()           # คนเดิมต่อกลับเข้ามาใหม่ ให้แทนที่ของเก่า
+                    r.guest, r.guest_name, r.empty_since, r.idle_since = ws, name, None, None
+                    room, role = r, "guest"
+                    await send(ws, {"op": "joined", "code": r.code, "host": r.host_name, "host_online": r.host is not None})
+                    await pair_if_ready(r)
+                continue
+            # ข้อความเกม -> ส่งต่อให้อีกฝั่ง
+            if room is not None:
+                if isinstance(raw, str) and len(raw) < 4000 and ('"start"' in raw or '"leave"' in raw):
+                    try:
+                        _t = json.loads(raw).get("t")
+                        if _t == "start": room.started = True          # เริ่มแมตช์แล้ว: ไม่โชว์ในรายการห้อง
+                        elif _t == "leave": room.started = False
+                    except Exception:
+                        pass
+                peer = room.guest if role == "host" else room.host
+                if peer is not None:
+                    try:
+                        await peer.send(raw)
+                    except Exception:
+                        pass
+    except Exception as e:
+        log.info("conn error: %s", e)
+    finally:
+        if room is not None:
+            if role == "host" and room.host is ws:
+                room.host = None
+                if room.idle_since is None: room.idle_since = time.time()
+                await send(room.guest, {"op": "peer_left"})
+            elif role == "guest" and room.guest is ws:
+                room.guest = None
+                room.idle_since = time.time()
+                await send(room.host, {"op": "peer_left"})
+            if room.host is None and room.guest is None:
+                room.empty_since = time.time()
+
+
+async def janitor():
+    while True:
+        await asyncio.sleep(min(30, max(1, IDLE_LIMIT // 4)))
+        now = time.time()
+        for code in [c for c, r in rooms.items() if r.empty_since and now - r.empty_since > ROOM_TTL]:
+            rooms.pop(code, None)
+        # ห้องที่ไม่มีคู่เล่นครบ 2 คนเกิน 1 ชั่วโมง (รอคนเข้าไม่มา / อีกคนออกกลางคันไปแล้ว) -> ปิดทิ้ง
+        for code, r in [(c, r) for c, r in rooms.items() if r.idle_since and now - r.idle_since > IDLE_LIMIT]:
+            rooms.pop(code, None)
+            closed_codes[code] = now
+            for w in (r.host, r.guest):
+                if w is not None:
+                    await send(w, {"op": "error", "msg": "ห้องถูกปิดเพราะไม่มีคนเล่นเกิน 1 ชั่วโมง — สร้างห้องใหม่ได้เลย", "closed": True})
+                    try:
+                        await w.close()
+                    except Exception:
+                        pass
+            log.info("closed idle room %s", code)
+        for code in [c for c, t in closed_codes.items() if now - t > 6 * 3600]:
+            closed_codes.pop(code, None)
+
+
+UPDATE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "update")
+STARTED = time.time()
+
+
+def read_version():
+    try:
+        with open(os.path.join(UPDATE_DIR, "version.json"), "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def _resp(status, body, ctype):
+    from websockets.http11 import Response
+    from websockets.datastructures import Headers
+    if isinstance(body, str):
+        body = body.encode("utf-8")
+    h = Headers([("Content-Type", ctype), ("Content-Length", str(len(body))), ("Cache-Control", "no-cache"),
+                 ("Access-Control-Allow-Origin", "*")])
+    return Response(status, HTTPStatus(status).phrase, h, body)
+
+
+def esc(x):
+    return str(x).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
+
+
+LANDING = """<!DOCTYPE html><html lang="th"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>Vanguard Online</title>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link href="https://fonts.googleapis.com/css2?family=Noto+Sans+Thai:wght@400;600;800&display=swap" rel="stylesheet">
+<style>
+:root{--bg:#060812;--panel:#10142a;--line:#2a3360;--gold:#f0c450;--gold2:#ffe49a;--cyan:#46c8ff;--text:#e8eefc;--muted:#8c98b9;--green:#3cd28c;--red:#eb4655}
+*{box-sizing:border-box;margin:0;padding:0}
+body{font-family:'Noto Sans Thai',system-ui,sans-serif;color:var(--text);background:radial-gradient(ellipse at 50% 0%,#1a2350 0%,var(--bg) 60%) fixed;min-height:100vh;overflow-x:hidden}
+.sigil{position:fixed;inset:0;pointer-events:none;opacity:.18;display:flex;align-items:center;justify-content:center}
+.sigil svg{width:min(120vh,120vw);animation:spin 120s linear infinite}
+@keyframes spin{to{transform:rotate(360deg)}}
+.wrap{position:relative;max-width:1040px;margin:0 auto;padding:56px 24px 80px}
+.hero{text-align:center;margin-bottom:40px}
+.kicker{color:var(--cyan);letter-spacing:.35em;font-weight:800;font-size:14px;text-shadow:0 0 18px rgba(70,200,255,.6)}
+h1{font-size:clamp(44px,8vw,92px);font-weight:800;letter-spacing:.02em;line-height:1.05;margin:10px 0 14px;
+background:linear-gradient(180deg,var(--gold2),var(--gold) 55%,#b8862a);-webkit-background-clip:text;color:transparent;filter:drop-shadow(0 0 24px rgba(240,196,80,.35))}
+.sub{color:var(--muted);font-size:18px}
+.status{display:inline-flex;gap:10px;align-items:center;margin-top:22px;padding:10px 18px;border:1px solid var(--line);border-radius:999px;background:rgba(16,20,42,.8)}
+.dot{width:10px;height:10px;border-radius:50%;background:var(--green);box-shadow:0 0 12px var(--green);animation:pulse 2s infinite}
+@keyframes pulse{50%{opacity:.4}}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:16px;margin:28px 0}
+.card{background:linear-gradient(180deg,rgba(26,32,64,.9),rgba(14,18,38,.9));border:1px solid var(--line);border-radius:18px;padding:22px;position:relative;overflow:hidden}
+.card:before{content:"";position:absolute;inset:0 0 auto 0;height:3px;background:linear-gradient(90deg,transparent,var(--gold),transparent)}
+.num{font-size:42px;font-weight:800;color:var(--gold2)}
+.lbl{color:var(--muted);font-weight:600}
+h2{font-size:24px;margin:36px 0 14px;display:flex;align-items:center;gap:10px}
+h2:before{content:"";width:5px;height:24px;background:var(--gold);border-radius:3px}
+.steps{counter-reset:s;display:grid;gap:12px}
+.step{display:flex;gap:16px;align-items:flex-start;background:rgba(16,20,42,.8);border:1px solid var(--line);border-radius:14px;padding:16px 18px}
+.step:before{counter-increment:s;content:counter(s);flex:none;width:34px;height:34px;border-radius:50%;display:grid;place-items:center;font-weight:800;color:#1a1300;background:linear-gradient(180deg,var(--gold2),var(--gold))}
+.btn{display:inline-block;margin-top:18px;padding:16px 34px;border-radius:14px;font-weight:800;font-size:18px;color:#1a1300;text-decoration:none;
+background:linear-gradient(180deg,var(--gold2),var(--gold));box-shadow:0 8px 30px rgba(240,196,80,.35);transition:transform .15s}
+.btn:hover{transform:translateY(-2px)}
+.ver{color:var(--muted)} .notes{white-space:pre-wrap;color:var(--text);margin-top:8px}
+code{background:#0a0d1c;border:1px solid var(--line);border-radius:6px;padding:2px 8px;color:var(--cyan)}
+footer{margin-top:56px;text-align:center;color:var(--muted);font-size:13px}
+</style></head><body>
+<div class="sigil"><svg viewBox="-100 -100 200 200" fill="none" stroke="#46c8ff" stroke-width=".6">
+<circle r="95"/><circle r="88"/><circle r="60"/><circle r="34"/>
+<polygon points="0,-86 74.5,43 -74.5,43" stroke="#f0c450"/><polygon points="0,86 74.5,-43 -74.5,-43" stroke="#f0c450"/>
+<polygon points="60,0 30,52 -30,52 -60,0 -30,-52 30,-52"/></svg></div>
+<div class="wrap">
+<div class="hero"><div class="kicker">CARDFIGHT!!</div><h1>VANGUARD ONLINE</h1>
+<div class="sub">โต๊ะเล่นการ์ดแวนการ์ดออนไลน์ เล่นกับเพื่อนได้ทุกที่ ไม่ต้องมีการ์ดจริง</div>
+<div class="status"><span class="dot"></span>เซิร์ฟเวอร์ออนไลน์ • เวอร์ชันล่าสุด <b>v{version}</b></div>
+{download}</div>
+<div class="grid">
+<div class="card"><div class="num">{users}</div><div class="lbl">ผู้เล่นที่สมัครแล้ว</div></div>
+<div class="card"><div class="num">{playing}</div><div class="lbl">ห้องที่กำลังเล่น</div></div>
+<div class="card"><div class="num">{waiting}</div><div class="lbl">ห้องที่รอคนเข้า</div></div>
+<div class="card"><div class="num">{uptime}</div><div class="lbl">เซิร์ฟเวอร์ทำงานมาแล้ว</div></div>
+</div>
+<h2>วิธีเริ่มเล่น</h2>
+<div class="steps">
+<div class="step"><div>โหลดแอป แตกไฟล์ zip แล้วเปิด <code>VanguardOnline.exe</code></div></div>
+<div class="step"><div>กด <b>สมัครสมาชิก</b> ตั้งชื่อผู้เล่น (ชื่อห้ามซ้ำกับคนอื่น)</div></div>
+<div class="step"><div>กด <b>PLAY ONLINE</b> แล้วสร้างห้อง หรือกด JOIN ห้องที่เปิดรออยู่ / ใส่รหัสห้องที่เพื่อนบอก</div></div>
+<div class="step"><div>ยังไม่มีเด็ค? เข้าห้องได้เลย ระบบจะยืมเด็คของ Host ให้อัตโนมัติ</div></div>
+</div>
+<h2>อัปเดตล่าสุด</h2>
+<div class="card"><div class="ver">v{version} • {released}</div><div class="notes">{notes}</div></div>
+<footer>Vanguard Online — โปรเจกต์แฟนเมดสำหรับเล่นกับเพื่อน ไม่ได้ใช้เชิงพาณิชย์</footer>
+</div></body></html>"""
+
+
+def fmt_uptime(sec):
+    sec = int(sec)
+    if sec < 3600: return f"{sec // 60} นาที"
+    if sec < 86400: return f"{sec // 3600} ชม."
+    return f"{sec // 86400} วัน"
+
+
+async def http_routes(connection, request):
+    """หน้าเว็บ + ไฟล์อัปเดต (คำขอที่ไม่ใช่ WebSocket)"""
+    if request.headers.get("Upgrade", "").lower() == "websocket":
+        return None
+    path = request.path.split("?")[0]
+    if path == "/version.json":
+        v = read_version()
+        return _resp(200, json.dumps(v, ensure_ascii=False), "application/json; charset=utf-8") if v else _resp(404, "{}", "application/json")
+    if path == "/update/game.zip":
+        try:
+            with open(os.path.join(UPDATE_DIR, "game.zip"), "rb") as f:
+                return _resp(200, f.read(), "application/zip")
+        except OSError:
+            return _resp(404, "no update", "text/plain")
+    if path == "/api/stats":
+        try:
+            users = await store.count_users()
+        except Exception:
+            users = None
+        return _resp(200, json.dumps({"rooms": len(rooms), "users": users, "storage": "database" if DB_URL else "file"}), "application/json")
+    if path in ("/", "/index.html"):
+        v = read_version()
+        try:
+            users = await store.count_users()
+        except Exception:
+            users = "-"
+        playing = sum(1 for r in rooms.values() if r.host and r.guest)
+        waiting = sum(1 for r in rooms.values() if r.host and not r.guest)
+        dl = v.get("download_url")
+        html = LANDING
+        for k, val in {"version": esc(v.get("version", "-")), "released": esc(v.get("released", "")),
+                       "notes": esc(v.get("notes") or "-"), "users": users, "playing": playing, "waiting": waiting,
+                       "uptime": fmt_uptime(time.time() - STARTED),
+                       "download": f'<div><a class="btn" href="{esc(dl)}">ดาวน์โหลดแอป (Windows)</a></div>' if dl else ""}.items():
+            html = html.replace("{" + k + "}", str(val))
+        html = html.replace("<!--storage-->", "")
+        html += f"<!-- Vanguard Online relay OK - storage: {'database' if DB_URL else 'file (TEMPORARY)'} -->"
+        return _resp(200, html, "text/html; charset=utf-8")
+    if path == "/health":
+        return _resp(200, f"Vanguard Online relay OK - rooms: {len(rooms)} - storage: {'database' if DB_URL else 'file (TEMPORARY)'}\n", "text/plain; charset=utf-8")
+    return _resp(404, "not found", "text/plain")
+
+
+async def main():
+    port = int(os.environ.get("PORT", "8765"))
+    await store.init()
+    asyncio.create_task(janitor())
+    async with serve(handler, "0.0.0.0", port, max_size=MAX_MSG, ping_interval=20, ping_timeout=30,
+                     process_request=http_routes, compression=None):
+        log.info("relay listening on %s", port)
+        await asyncio.Future()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

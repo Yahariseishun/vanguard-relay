@@ -1,0 +1,2 @@
+websockets>=13,<18
+asyncpg>=0.29,<1
