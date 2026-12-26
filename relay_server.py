@@ -7,7 +7,7 @@ relay_server.py — เซิร์ฟเวอร์ตัวกลางขอ
 
 รัน:  pip install websockets  &&  python relay_server.py      (พอร์ตจาก env PORT หรือ 8765)
 """
-import asyncio, base64, json, os, random, secrets, time, logging, hashlib, hmac, unicodedata, urllib.parse
+import asyncio, base64, json, os, random, re, secrets, time, logging, hashlib, hmac, unicodedata, urllib.parse
 from http import HTTPStatus
 from websockets.asyncio.server import serve
 
@@ -560,11 +560,83 @@ class Room:
         self.created = time.time()
         self.empty_since = None
         self.started = False
+        self.specs = {}                   # เลข -> Spectator (คนที่ 3 เข้ามาดู)
+        self.due = set()
+        self.last = {}                    # ฝั่ง -> สภาพโต๊ะล่าสุด (ให้คนที่เพิ่งเข้ามาดูเห็นทันที)
         self.idle_since = time.time()     # เริ่มนับตอนห้องยังไม่มีคู่เล่นครบ 2 คน
 
     def info(self):
         return {"code": self.code, "host": self.host_name, "guest": self.guest_name if self.guest else "",
-                "full": self.guest is not None, "age": int(time.time() - self.created)}
+                "full": self.guest is not None, "age": int(time.time() - self.created), "started": self.started, "specs": len(self.specs)}
+
+
+MAX_SPECS = int(os.environ.get("MAX_SPECTATORS", "12"))
+SPEC_TYPES = {"state", "log", "chat", "battle", "battle_end", "battle_cancel", "reveal", "sfx", "sfx_custom", "first", "rematch", "leave"}
+_T = re.compile(r'^\{\s*"t"\s*:\s*"(\w+)"')
+_SP = re.compile(r'^\{\s*"t"\s*:\s*"a[cx]"\s*,\s*"sp"\s*:\s*(\d+)\s*,')
+_spec_no = [0]
+
+
+class Spectator:
+    """ผู้ชม 1 คน: มีคิวของตัวเอง เน็ตผู้ชมช้าแค่ไหนก็ไม่ทำให้คนเล่นหน่วง"""
+    def __init__(self, ws, name):
+        _spec_no[0] += 1
+        self.id, self.ws, self.name = _spec_no[0], ws, name
+        self.q = asyncio.Queue(400)
+        self.task = asyncio.create_task(self._run())
+
+    def push(self, raw):
+        try:
+            self.q.put_nowait(raw)
+        except asyncio.QueueFull:          # รับไม่ทันจริงๆ: ตัดสาย เครื่องผู้ชมจะต่อเข้ามาใหม่เอง
+            self.stop()
+
+    async def _run(self):
+        try:
+            while True:
+                await asyncio.wait_for(self.ws.send(await self.q.get()), PEER_TIMEOUT)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            bg(self.ws.close())
+
+    def stop(self):
+        self.task.cancel()
+        bg(self.ws.close())
+
+
+def to_specs(room, role, raw, t):
+    if t == "state":
+        room.last[role] = raw
+        if room.specs and role not in room.due:      # สภาพโต๊ะส่งให้ผู้ชมไม่เกิน ~3 ครั้ง/วิ (ประหยัดเน็ตเซิร์ฟเวอร์ฟรี) แต่ได้อันล่าสุดเสมอ
+            room.due.add(role); bg(flush_state(room, role))
+        return
+    if room.specs and t in SPEC_TYPES:
+        m = '{"t":"spec","f":"' + role + '","m":' + raw + "}"
+        for s in list(room.specs.values()): s.push(m)
+
+
+async def flush_state(room, role):
+    await asyncio.sleep(0.3)
+    room.due.discard(role)
+    raw = room.last.get(role)
+    if raw:
+        m = '{"t":"spec","f":"' + role + '","m":' + raw + "}"
+        for s in list(room.specs.values()): s.push(m)
+
+
+def spec_info(room, op="spec_info"):
+    return json.dumps({"op": op, "code": room.code, "host": room.host_name, "guest": room.guest_name, "host_on": room.host is not None,
+                       "guest_on": room.guest is not None, "started": room.started}, ensure_ascii=False)
+
+
+async def tell_specs(room):
+    for s in list(room.specs.values()): s.push(spec_info(room))
+
+
+async def tell_players(room, join=""):
+    m = {"op": "specs", "names": [s.name for s in room.specs.values()], "join": join}
+    await send(room.host, m); await send(room.guest, m)
 
 
 def new_code():
@@ -623,6 +695,7 @@ async def leave_room(ws, room, role):
         await send(room.host, {"op": "peer_left"})
     if room.host is None and room.guest is None and room.empty_since is None:
         room.empty_since = time.time()
+    await tell_specs(room)
 
 
 async def pair_if_ready(room):
@@ -630,11 +703,13 @@ async def pair_if_ready(room):
         room.idle_since = None
         await send(room.host, {"op": "paired", "peer": room.guest_name})
         await send(room.guest, {"op": "paired", "peer": room.host_name})
+        if room.specs: await tell_players(room); await tell_specs(room)
         log.info("room %s paired (%s vs %s)", room.code, room.host_name, room.guest_name)
 
 
 async def handler(ws):
     room, role = None, None
+    spec = None
     auth_ops = 0
     try:
         async for raw in ws:
@@ -661,18 +736,37 @@ async def handler(ws):
                 if isinstance(op, str) and op.startswith("lib_"):
                     await send(ws, await handle_lib(msg))
                     continue
-                if op in ("host", "join"):
+                if op == "ping":                          # คนที่รอเพื่อนอยู่ในห้อง ส่งมากันเซิร์ฟเวอร์หลับ
+                    await send(ws, {"op": "pong"}); continue
+                if op in ("host", "join", "watch"):
                     uname = await auth_user(msg.get("auth"))
                     if not uname:
                         await send(ws, {"op": "error", "msg": "กรุณาเข้าสู่ระบบใหม่ (เซสชันหมดอายุ)", "auth": True}); continue
                     msg["name"] = uname
                     if room is not None:              # สายเดียวกันย้ายห้อง: ออกจากห้องเก่าให้เรียบร้อยก่อน ห้องจะได้ไม่ค้าง
-                        await leave_room(ws, room, role)
+                        if spec is not None:
+                            room.specs.pop(spec.id, None); spec.task.cancel(); spec = None
+                        else: await leave_room(ws, room, role)
                         room, role = None, None
                 if op == "list":
                     lst = [r.info() for r in rooms.values() if r.public and r.host is not None and r.guest is None and not r.started]
                     lst.sort(key=lambda d: d["age"])
-                    await send(ws, {"op": "rooms", "rooms": lst[:50], "online": sum(1 for r in rooms.values() if r.host or r.guest)})
+                    wl = [r.info() for r in rooms.values() if r.public and (r.host or r.guest) and (r.guest is not None or r.started)]      # กำลังเล่นอยู่: เข้าไปดูได้
+                    wl.sort(key=lambda d: d["age"])
+                    await send(ws, {"op": "rooms", "rooms": lst[:50], "watch": wl[:50], "online": sum(1 for r in rooms.values() if r.host or r.guest)})
+                elif op == "watch":
+                    code = str(msg.get("code", "")).upper().strip()
+                    r = rooms.get(code)
+                    if not r or (r.host is None and r.guest is None):
+                        await send(ws, {"op": "error", "msg": f"ไม่พบห้อง {code} หรือไม่มีใครอยู่ในห้องแล้ว"}); continue
+                    if len(r.specs) >= MAX_SPECS:
+                        await send(ws, {"op": "error", "msg": f"ห้องนี้มีคนดูเต็มแล้ว ({MAX_SPECS} คน)"}); continue
+                    room, role = r, "watch"
+                    spec = Spectator(ws, msg["name"]); r.specs[spec.id] = spec
+                    spec.push(spec_info(r, "watching"))
+                    for k, raw_ in r.last.items(): spec.push('{"t":"spec","f":"' + k + '","m":' + raw_ + "}")
+                    await tell_players(r, msg["name"])
+                    log.info("%s watching room %s", msg["name"], code)
                 elif op == "host":
                     name = str(msg.get("name", "Host"))[:20]
                     code, token = str(msg.get("code") or "").upper(), msg.get("token")
@@ -720,17 +814,36 @@ async def handler(ws):
                 continue
             # ข้อความเกม -> ส่งต่อให้อีกฝั่ง
             if room is not None:
+                if role == "watch":                       # ผู้ชมทำได้อย่างเดียว: ขอไฟล์รูป/เสียงการ์ด
+                    try: q = json.loads(raw) if isinstance(raw, str) and len(raw) < 400 else {}
+                    except ValueError: q = {}
+                    if isinstance(q, dict) and q.get("t") == "na" and isinstance(q.get("h"), str) and type(q.get("o")) is int:
+                        who = room.guest if q.get("to") == "guest" else room.host
+                        if who is None: spec.push(json.dumps({"t": "ax", "h": q["h"]}))
+                        else: bg(relay_to(who, json.dumps({"t": "na", "sp": spec.id, "h": q["h"], "o": q["o"]}, separators=(",", ":"))))
+                    continue
                 if isinstance(raw, str):
-                    head = raw[:24].replace(" ", "")
-                    if head.startswith('{"t":"start"'): room.started = True          # เริ่มแมตช์แล้ว: ไม่โชว์ในรายการห้อง
-                    elif head.startswith('{"t":"leave"'): room.started = False
+                    m_ = _T.match(raw[:40]); t = m_.group(1) if m_ else ""
+                    if t in ("ac", "ax"):
+                        sp = _SP.match(raw[:80])
+                        if sp:                            # ไฟล์ที่ผู้ชมขอ: ส่งให้คนนั้นคนเดียว
+                            s = room.specs.get(int(sp.group(1)))
+                            if s: s.push(raw)
+                            continue
+                    elif t == "start":                    # เริ่มแมตช์แล้ว: ไม่โชว์ในห้องที่รอคน
+                        room.started = True; room.last.clear(); await tell_specs(room)
+                    elif t == "leave": room.started = False
+                    to_specs(room, role, raw, t)
                 peer = room.guest if role == "host" else room.host
                 if peer is not None:
                     await relay_to(peer, raw)
     except Exception as e:
         log.info("conn error: %s", e)
     finally:
-        if room is not None:
+        if spec is not None:
+            spec.task.cancel()
+            if room.specs.pop(spec.id, None): await tell_players(room)
+        elif room is not None:
             await leave_room(ws, room, role)
 
 
@@ -756,12 +869,12 @@ async def sweep():
         for k in [k for k, f in fails.items() if f[1] < now - 3600 and len(fails) > 500]: del fails[k]
         for k in [k for k, v in regs.items() if not v or now - v[-1] > 3600]: del regs[k]
         for code in [c for c, r in rooms.items() if r.empty_since and now - r.empty_since > ROOM_TTL]:
-            rooms.pop(code, None)
+            for s in rooms.pop(code).specs.values(): bg(say_closed(s.ws))
         # ห้องที่ไม่มีคู่เล่นครบ 2 คนเกิน 1 ชั่วโมง (รอคนเข้าไม่มา / อีกคนออกกลางคันไปแล้ว) -> ปิดทิ้ง
         for code, r in [(c, r) for c, r in rooms.items() if r.idle_since and now - r.idle_since > IDLE_LIMIT]:
             rooms.pop(code, None)
             closed_codes[code] = now
-            for w in (r.host, r.guest):
+            for w in (r.host, r.guest, *(s.ws for s in r.specs.values())):
                 if w is not None:
                     bg(say_closed(w))
             log.info("closed idle room %s", code)
